@@ -10,7 +10,13 @@ const DEFAULT_CONFIG: ChromeConfig = {
 
 const consoleLogs: ConsoleEntry[] = [];
 const networkLogs: NetworkEntry[] = [];
-let activePageUrl: string | null = null;
+const MAX_LOG_ENTRIES = 1000;
+const listenedPages = new WeakSet<Page>();
+let activePage: Page | null = null;
+
+export function setActivePage(page: Page): void {
+  activePage = page;
+}
 
 export function getConsoleLogs(): ConsoleEntry[] {
   return consoleLogs;
@@ -128,6 +134,9 @@ async function launchChrome(config: ChromeConfig): Promise<void> {
 }
 
 function setupPageListeners(page: Page): void {
+  if (listenedPages.has(page)) return;
+  listenedPages.add(page);
+
   page.on('console', (msg) => {
     consoleLogs.push({
       type: msg.type(),
@@ -135,6 +144,7 @@ function setupPageListeners(page: Page): void {
       timestamp: Date.now(),
       url: page.url(),
     });
+    if (consoleLogs.length > MAX_LOG_ENTRIES) consoleLogs.splice(0, consoleLogs.length - MAX_LOG_ENTRIES);
   });
 
   page.on('requestfinished', async (request) => {
@@ -149,6 +159,7 @@ function setupPageListeners(page: Page): void {
         duration: timing?.responseEnd ?? 0,
         size: (await response?.body().catch(() => null))?.length ?? 0,
       });
+      if (networkLogs.length > MAX_LOG_ENTRIES) networkLogs.splice(0, networkLogs.length - MAX_LOG_ENTRIES);
     } catch {
       // Ignore errors from detached pages
     }
@@ -163,7 +174,7 @@ export async function getConnection(
   const config: ChromeConfig = { ...DEFAULT_CONFIG, ...overrides };
 
   if (connection?.browser?.isConnected()) {
-    return buildConnection(connection.browser, config);
+    return buildConnection(connection.browser);
   }
 
   const isRunning = await isChromeRunningWithDebugging(config.port);
@@ -175,15 +186,20 @@ export async function getConnection(
   const browser = await chromium.connectOverCDP(cdpUrl);
   connection = { browser, config };
 
-  return buildConnection(browser, config);
+  return buildConnection(browser);
 }
 
-function buildConnection(browser: Browser, _config: ChromeConfig): ChromeConnection {
+function buildConnection(browser: Browser): ChromeConnection {
   return {
     browser,
     context: browser.contexts()[0]!,
 
     async getActivePage(): Promise<Page> {
+      if (activePage && !activePage.isClosed()) {
+        setupPageListeners(activePage);
+        return activePage;
+      }
+
       const contexts = browser.contexts();
       if (contexts.length === 0) {
         throw new Error('No browser contexts available');
@@ -199,11 +215,7 @@ function buildConnection(browser: Browser, _config: ChromeConfig): ChromeConnect
       }
 
       const page = pages[pages.length - 1]!;
-
-      if (page.url() !== activePageUrl) {
-        activePageUrl = page.url();
-        setupPageListeners(page);
-      }
+      setupPageListeners(page);
 
       return page;
     },
